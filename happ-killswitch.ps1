@@ -44,8 +44,7 @@ $HappDir    = Find-HappDir
 $AppRel    = 'Happ.exe', 'happd.exe', 'happ-tcping.exe', 'happ-diag.exe', 'core\xray.exe', 'tun\sing-box.exe', 'tun2\tun2proxy-bin.exe'
 $TunAlias   = 'happ-xray'
 $InstallDir = Join-Path $env:ProgramData 'HappKillSwitch'
-$Curl       = Join-Path $env:SystemRoot 'System32\curl.exe'
-$TestUrls   = 'https://1.1.1.1/cdn-cgi/trace', 'http://www.msftconnecttest.com/connecttest.txt'
+$TestTargets = @(@('1.1.1.1', 443), @('8.8.8.8', 443), @('9.9.9.9', 443))
 $WindhawkKey     = 'HKLM:\SOFTWARE\Windhawk\Engine\Settings'
 $WindhawkExclude = 'xray.exe', 'sing-box.exe', 'tun2proxy-bin.exe', 'udpgw-server.exe', 'happd.exe', 'Happ.exe', 'happ-tcping.exe', 'happ-diag.exe', 'cowork-svc.exe'
 
@@ -435,15 +434,28 @@ function Test-TunnelUp {
   [bool]($a -and $a.Status -eq 'Up')
 }
 
-function Test-Url([string]$Url, [string]$BindIp) {
-  $a = @('-s', '-o', 'NUL', '-w', '%{http_code}', '-m', '8')
-  if ($BindIp) { $a += @('--interface', $BindIp) }
-  $code = & $Curl @a $Url
-  ($LASTEXITCODE -eq 0) -and ("$code" -match '^[1-5][0-9][0-9]$')
+# Connectivity checks are in-process TCP connects, not curl: Microsoft Defender flags
+# "curl -s -o NUL ..." launched from an elevated PowerShell as ClickFix (Trojan) and kills it,
+# which would make the self-test fail and roll the kill switch back.
+function Test-Tcp([string]$Ip, [int]$Port, [string]$BindIp) {
+  $c = $null
+  try {
+    if ($BindIp) {
+      $c = [System.Net.Sockets.TcpClient]::new([System.Net.IPEndPoint]::new([System.Net.IPAddress]::Parse($BindIp), 0))
+    } else {
+      $c = [System.Net.Sockets.TcpClient]::new([System.Net.Sockets.AddressFamily]::InterNetwork)
+    }
+    $task = $c.ConnectAsync($Ip, $Port)
+    [bool]($task.Wait(6000) -and $c.Connected)
+  } catch {
+    $false
+  } finally {
+    if ($c) { $c.Close() }
+  }
 }
 
-function Test-AnyUrl([string]$BindIp) {
-  foreach ($u in $TestUrls) { if (Test-Url $u $BindIp) { return $true } }
+function Test-Internet([string]$BindIp) {
+  foreach ($t in $TestTargets) { if (Test-Tcp $t[0] $t[1] $BindIp) { return $true } }
   $false
 }
 
@@ -493,7 +505,7 @@ function Invoke-On {
   Set-WindhawkExclusions
 
   if (Test-TunnelUp) {
-    if (Test-AnyUrl) {
+    if (Test-Internet) {
       Good 'Через туннель интернет работает.'
     } else {
       Bad 'Через туннель интернет НЕ работает. Откатываю kill switch, чтобы ты не остался без сети.'
@@ -503,7 +515,7 @@ function Invoke-On {
     }
     $ip = Get-PhysicalIPv4
     if ($ip) {
-      if (Test-AnyUrl $ip) { Bad "Прямой выход через $ip НЕ заблокирован, kill switch не действует!" }
+      if (Test-Internet $ip) { Bad "Прямой выход через $ip НЕ заблокирован, kill switch не действует!" }
       else { Good "Прямой выход мимо туннеля (через $ip) заблокирован." }
     }
   } else {
@@ -529,17 +541,18 @@ function Invoke-Simulate {
   Say 'xray убит. Жду 6 секунд, пока Happ снимет туннель...'
   Start-Sleep -Seconds 6
   if (Test-TunnelUp) { Warn 'Туннель ещё поднят, проверка может быть неточной.' }
-  if (Test-AnyUrl) { Bad 'УТЕЧКА: интернет доступен без туннеля!' }
+  if (Test-Internet) { Bad 'УТЕЧКА: интернет доступен без туннеля!' }
   else { Good 'Без туннеля интернет закрыт: kill switch сработал.' }
 
   $wsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
   if (Test-Path $wsl) {
-    $job = Start-Job { & wsl.exe --exec curl -s -o /dev/null -w '%{http_code}' -m 6 https://1.1.1.1/cdn-cgi/trace }
+    # Plain "curl --head", judged by exit code only (0 = reached the internet, 7/28 = no route / timeout).
+    $job = Start-Job { & wsl.exe --exec curl --head --max-time 6 https://1.1.1.1/ 2>&1 | Out-Null; $LASTEXITCODE }
     if (Wait-Job $job -Timeout 40) {
-      $c = "$(Receive-Job $job -ErrorAction SilentlyContinue)".Trim()
-      if ($c -match '^[1-5][0-9][0-9]$') { Warn 'WSL/Docker: трафик ИДЁТ мимо kill switch (NAT виртуалки не закрыт).' }
-      elseif ($c -eq '000') { Good 'WSL/Docker: тоже закрыт.' }
-      else { Say "WSL: непонятный ответ ($c), пропускаю." }
+      $c = "$(Receive-Job $job -ErrorAction SilentlyContinue | Select-Object -Last 1)".Trim()
+      if ($c -eq '0') { Warn 'WSL/Docker: трафик ИДЁТ мимо kill switch (NAT виртуалки не закрыт).' }
+      elseif ($c -in '7', '28', '35', '56') { Good 'WSL/Docker: тоже закрыт.' }
+      else { Say "WSL: непонятный результат (код $c), пропускаю." }
     } else { Say 'WSL не ответил за 40 с, пропускаю.' }
     Remove-Job $job -Force
   }
@@ -547,7 +560,7 @@ function Invoke-Simulate {
   Say 'Теперь подключись в Happ. Жду до 3 минут...'
   $deadline = (Get-Date).AddMinutes(3)
   while ((Get-Date) -lt $deadline) {
-    if ((Test-TunnelUp) -and (Test-AnyUrl)) { Good 'Happ снова подключён, интернет через туннель работает.'; return }
+    if ((Test-TunnelUp) -and (Test-Internet)) { Good 'Happ снова подключён, интернет через туннель работает.'; return }
     Start-Sleep -Seconds 3
   }
   Warn 'За 3 минуты Happ не подключился. Подключи вручную; если не выходит, выполни off.'
