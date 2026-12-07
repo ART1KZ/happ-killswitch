@@ -6,8 +6,9 @@
 
   Разрешено:
     - всё, что идёт через туннель (адаптер Wintun, IfType 53);
-    - сами программы Happ (Happ, happd, xray, sing-box, tun2proxy, tcping, diag) напрямую;
-    - loopback, локальная сеть (10/8, 172.16/12, 192.168/16, 169.254/16, multicast), DHCP.
+    - ядра Happ (happd, xray, sing-box, tun2proxy) напрямую, но только под SYSTEM, как их запускает служба Happ;
+    - окно Happ и его утилиты (Happ, happ-tcping, happ-diag) напрямую под любым пользователем;
+    - loopback, локальная сеть (10/8, 172.16/12, 192.168/16, 169.254/16, multicast), ответы DHCP.
   Всё остальное, входящее и исходящее, IPv4 и IPv6, блокируется.
 
   Команды (после install.ps1 доступна команда killswitch в PowerShell 7;
@@ -42,7 +43,12 @@ function Find-HappDir {
 }
 
 $HappDir    = Find-HappDir
-$AppRel    = 'Happ.exe', 'happd.exe', 'happ-tcping.exe', 'happ-diag.exe', 'core\xray.exe', 'tun\sing-box.exe', 'tun2\tun2proxy-bin.exe'
+# Happ's network cores run under SYSTEM: the HappService (happd) starts them. Allowing them by path for any
+# user would let any program run xray.exe with its own config as a direct proxy, so they match only as SYSTEM.
+$SystemAppRel = 'happd.exe', 'core\xray.exe', 'tun\sing-box.exe', 'tun2\tun2proxy-bin.exe'
+# The Happ window runs as the user and starts the server pings itself. tcping only opens a TCP handshake,
+# diag talks to happd over local IPC.
+$UserAppRel   = 'Happ.exe', 'happ-tcping.exe', 'happ-diag.exe'
 $TunAlias   = 'happ-xray'
 $InstallDir = Join-Path $env:ProgramData 'HappKillSwitch'
 $TestTargets = @(@('1.1.1.1', 443), @('8.8.8.8', 443), @('9.9.9.9', 443))
@@ -127,6 +133,9 @@ namespace HappKs
         [DllImport("fwpuclnt.dll")] public static extern uint FwpmFilterGetByKey0(IntPtr engineHandle, ref Guid key, out IntPtr filter);
         [DllImport("fwpuclnt.dll", CharSet = CharSet.Unicode)] public static extern uint FwpmGetAppIdFromFileName0(string fileName, out IntPtr appId);
         [DllImport("fwpuclnt.dll")] public static extern void FwpmFreeMemory0(ref IntPtr p);
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint revision, out IntPtr sd, out uint size);
+        [DllImport("kernel32.dll")] public static extern IntPtr LocalFree(IntPtr p);
     }
 
     public sealed class KillSwitch : IDisposable
@@ -147,9 +156,12 @@ namespace HappKs
         static readonly Guid CondProtocol   = new Guid("3971ef2b-623e-4f9a-8cb1-6e79b806b9a7");
         static readonly Guid CondFlags      = new Guid("632ce23b-5167-435c-86d7-e903684aa80c");
         static readonly Guid CondIfType     = new Guid("daf8cd14-e09e-4c93-a5ae-c5c13b73ffca");
+        static readonly Guid CondUserId     = new Guid("af043a0a-b34d-4f86-979c-c90371af6e66");
+        // Grants FWP_ACTRL_MATCH_FILTER (CC) to LocalSystem only: the filter matches only sockets opened under SYSTEM.
+        public const string SystemOnlySddl = "D:(A;;CC;;;SY)";
 
         const uint RPC_C_AUTHN_WINNT = 10;
-        const uint FWP_UINT8 = 1, FWP_UINT16 = 2, FWP_UINT32 = 3, FWP_BYTE_BLOB_TYPE = 12, FWP_V4_ADDR_MASK = 0x100, FWP_V6_ADDR_MASK = 0x101;
+        const uint FWP_UINT8 = 1, FWP_UINT16 = 2, FWP_UINT32 = 3, FWP_BYTE_BLOB_TYPE = 12, FWP_SECURITY_DESCRIPTOR_TYPE = 14, FWP_V4_ADDR_MASK = 0x100, FWP_V6_ADDR_MASK = 0x101;
         const uint FWP_MATCH_EQUAL = 0, FWP_MATCH_FLAGS_ALL_SET = 6;
         const uint FWP_ACTION_BLOCK = 0x1001, FWP_ACTION_PERMIT = 0x1002;
         const uint FLAG_PERSISTENT = 1;
@@ -161,6 +173,12 @@ namespace HappKs
         readonly List<IntPtr> allocs = new List<IntPtr>();
         readonly List<IntPtr> wfpAllocs = new List<IntPtr>();
         int nextIndex;
+        readonly bool dryRun;
+        readonly List<string> planned = new List<string>();
+        string layerTag;
+        IntPtr systemSd = IntPtr.Zero;   // FWP_BYTE_BLOB over a self-relative SD, built once per Install/Plan
+
+        KillSwitch(bool dry) { dryRun = dry; LayoutCheck(); }
 
         public KillSwitch()
         {
@@ -193,16 +211,67 @@ namespace HappKs
             if (got != want) throw new Exception("Struct layout mismatch: " + what + " = " + got + ", expected " + want);
         }
 
-        public int Install(string[] appPaths)
+        // Self-relative security descriptor for an SDDL string (used as an ALE_USER_ID condition value).
+        public static byte[] BuildSd(string sddl)
         {
-            List<IntPtr> appIds = new List<IntPtr>();
-            foreach (string p in appPaths)
+            IntPtr sd; uint size;
+            if (!Native.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out sd, out size))
+                throw new Exception("ConvertStringSecurityDescriptorToSecurityDescriptorW failed: " + Marshal.GetLastWin32Error());
+            try { byte[] b = new byte[size]; Marshal.Copy(sd, b, 0, (int)size); return b; }
+            finally { Native.LocalFree(sd); }
+        }
+
+        IntPtr SdBlob(string sddl)
+        {
+            byte[] b = BuildSd(sddl);
+            IntPtr data = Alloc(b.Length);
+            Marshal.Copy(b, 0, data, b.Length);
+            IntPtr blob = Alloc(Marshal.SizeOf(typeof(ByteBlob)));
+            ByteBlob bb = new ByteBlob(); bb.size = (uint)b.Length; bb.data = data;
+            Marshal.StructureToPtr(bb, blob, false);
+            return blob;
+        }
+
+        List<IntPtr> AppIds(string[] paths)
+        {
+            List<IntPtr> ids = new List<IntPtr>();
+            foreach (string p in paths)
             {
                 IntPtr id;
                 Check(Native.FwpmGetAppIdFromFileName0(p, out id), "FwpmGetAppIdFromFileName0(" + p + ")");
                 wfpAllocs.Add(id);
-                appIds.Add(id);
+                ids.Add(id);
             }
+            return ids;
+        }
+
+        // Dry run: the filters Install would add, as "layer|name|weight[|user=SYSTEM]", without touching WFP.
+        public static string[] Plan(int userApps, int systemApps)
+        {
+            using (KillSwitch ks = new KillSwitch(true))
+            {
+                List<IntPtr> u = new List<IntPtr>(), s = new List<IntPtr>();
+                for (int i = 0; i < userApps; i++) u.Add(IntPtr.Zero);
+                for (int i = 0; i < systemApps; i++) s.Add(IntPtr.Zero);
+                ks.AddAllLayers(u, s);
+                return ks.planned.ToArray();
+            }
+        }
+
+        void AddAllLayers(List<IntPtr> userIds, List<IntPtr> systemIds)
+        {
+            systemSd = SdBlob(SystemOnlySddl);
+            nextIndex = 0;
+            AddLayer(LayerConnectV4, false, "out", userIds, systemIds);
+            AddLayer(LayerConnectV6, true, "out", userIds, systemIds);
+            AddLayer(LayerRecvV4, false, "in", userIds, systemIds);
+            AddLayer(LayerRecvV6, true, "in", userIds, systemIds);
+        }
+
+        public int Install(string[] userApps, string[] systemApps)
+        {
+            List<IntPtr> userIds = AppIds(userApps);
+            List<IntPtr> systemIds = AppIds(systemApps);
 
             Check(Native.FwpmTransactionBegin0(engine, 0), "FwpmTransactionBegin0");
             bool committed = false;
@@ -222,11 +291,7 @@ namespace HappKs
                 sl.weight = 0xFFFF;
                 Check(Native.FwpmSubLayerAdd0(engine, ref sl, IntPtr.Zero), "FwpmSubLayerAdd0");
 
-                nextIndex = 0;
-                AddLayer(LayerConnectV4, false, "out", appIds);
-                AddLayer(LayerConnectV6, true, "out", appIds);
-                AddLayer(LayerRecvV4, false, "in", appIds);
-                AddLayer(LayerRecvV6, true, "in", appIds);
+                AddAllLayers(userIds, systemIds);
 
                 Check(Native.FwpmTransactionCommit0(engine), "FwpmTransactionCommit0");
                 committed = true;
@@ -279,26 +344,43 @@ namespace HappKs
             return n;
         }
 
-        void AddLayer(Guid layer, bool v6, string dir, List<IntPtr> appIds)
+        void AddLayer(Guid layer, bool v6, string dir, List<IntPtr> userIds, List<IntPtr> systemIds)
         {
             string tag = dir + (v6 ? " v6" : " v4");
+            layerTag = tag;
 
             AddFilter(layer, "permit loopback " + tag, FWP_ACTION_PERMIT, 15,
                 new Condition[] { CondInt(CondFlags, FWP_UINT32, FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_MATCH_FLAGS_ALL_SET) });
 
-            Condition[] apps = new Condition[appIds.Count];
-            for (int i = 0; i < appIds.Count; i++) apps[i] = CondPtr(CondAppId, FWP_BYTE_BLOB_TYPE, appIds[i]);
-            AddFilter(layer, "permit Happ programs " + tag, FWP_ACTION_PERMIT, 14, apps);
+            // Conditions on the same field are OR'ed, on different fields AND'ed:
+            // (app1 OR app2 ...) for the user programs, (app1 OR ...) AND user is SYSTEM for the cores.
+            if (userIds.Count > 0)
+            {
+                Condition[] apps = new Condition[userIds.Count];
+                for (int i = 0; i < userIds.Count; i++) apps[i] = CondPtr(CondAppId, FWP_BYTE_BLOB_TYPE, userIds[i]);
+                AddFilter(layer, "permit Happ programs (any user) " + tag, FWP_ACTION_PERMIT, 14, apps);
+            }
+            if (systemIds.Count > 0)
+            {
+                Condition[] svc = new Condition[systemIds.Count + 1];
+                for (int i = 0; i < systemIds.Count; i++) svc[i] = CondPtr(CondAppId, FWP_BYTE_BLOB_TYPE, systemIds[i]);
+                svc[systemIds.Count] = CondPtr(CondUserId, FWP_SECURITY_DESCRIPTOR_TYPE, systemSd);
+                AddFilter(layer, "permit Happ services (SYSTEM only) " + tag, FWP_ACTION_PERMIT, 14, svc);
+            }
 
             AddFilter(layer, "permit tunnel (Wintun) " + tag, FWP_ACTION_PERMIT, 13,
                 new Condition[] { CondInt(CondIfType, FWP_UINT32, IF_TYPE_PROP_VIRTUAL, FWP_MATCH_EQUAL) });
 
-            // Only the DHCP client port pair (68->67, 546->547). Without the local port, any program could
-            // reach any internet host over UDP/67. The server address stays open: some ISPs run DHCP on a public IP.
-            AddFilter(layer, "permit DHCP " + tag, FWP_ACTION_PERMIT, 12, new Condition[] {
-                CondInt(CondProtocol, FWP_UINT8, 17, FWP_MATCH_EQUAL),
-                CondInt(CondLocalPort, FWP_UINT16, (uint)(v6 ? 546 : 68), FWP_MATCH_EQUAL),
-                CondInt(CondRemotePort, FWP_UINT16, (uint)(v6 ? 547 : 67), FWP_MATCH_EQUAL) });
+            // DHCP: outgoing requests go to 255.255.255.255 or to a private DHCP server, both covered by the LAN
+            // rule below; an outgoing DHCP rule to any address would give every program a UDP channel to any host
+            // via local port 68. Only the reply from a DHCP server with a public address (some ISPs) needs its own
+            // inbound rule. Renewal with such a server falls back to broadcast (rebind), as with WireGuard.
+            // DHCPv6 needs none: it runs between fe80::/10 and ff02::1:2, inside the LAN rule.
+            if (dir == "in" && !v6)
+                AddFilter(layer, "permit DHCP " + tag, FWP_ACTION_PERMIT, 12, new Condition[] {
+                    CondInt(CondProtocol, FWP_UINT8, 17, FWP_MATCH_EQUAL),
+                    CondInt(CondLocalPort, FWP_UINT16, 68, FWP_MATCH_EQUAL),
+                    CondInt(CondRemotePort, FWP_UINT16, 67, FWP_MATCH_EQUAL) });
 
             Condition[] lan = v6
                 ? new Condition[] { V6("fe80::", 10), V6("ff00::", 8), V6("fc00::", 7) }
@@ -312,6 +394,10 @@ namespace HappKs
         void AddFilter(Guid layer, string name, uint action, byte weight, Condition[] conds)
         {
             if (nextIndex >= MaxFilters) throw new Exception("Too many filters");
+            bool byUser = false;
+            foreach (Condition c in conds) if (c.fieldKey == CondUserId) byUser = true;
+            planned.Add(layerTag + "|" + name + "|w" + weight + (byUser ? "|user=SYSTEM" : ""));
+            if (dryRun) { nextIndex++; return; }
             Filter f = new Filter();
             f.filterKey = FilterKey(nextIndex);
             f.displayData.name = Str("Happ kill switch: " + name);
@@ -432,11 +518,12 @@ namespace HappKs
 if (-not ('HappKs.KillSwitch' -as [type])) { Add-Type -TypeDefinition $cs -Language CSharp }
 
 function Get-HappApps {
-  $list = @(foreach ($r in $AppRel) { $p = Join-Path $HappDir $r; if (Test-Path -LiteralPath $p) { $p } })
-  if (-not ($list | Where-Object { $_ -like '*\core\xray.exe' })) {
+  $existing = { param($rel) @(foreach ($r in $rel) { $p = Join-Path $HappDir $r; if (Test-Path -LiteralPath $p) { $p } }) }
+  $sys = & $existing $SystemAppRel
+  if (-not ($sys | Where-Object { $_ -like '*\core\xray.exe' })) {
     throw "Не найден $HappDir\core\xray.exe. Happ установлен в другое место?"
   }
-  $list
+  [pscustomobject]@{ User = [string[]](& $existing $UserAppRel); System = [string[]]$sys }
 }
 
 function Test-TunnelUp {
@@ -516,9 +603,11 @@ function Set-WindhawkExclusions {
 function Invoke-On {
   $apps = Get-HappApps
   $ks = New-Object HappKs.KillSwitch
-  try { $n = $ks.Install([string[]]$apps) } finally { $ks.Dispose() }
+  try { $n = $ks.Install($apps.User, $apps.System) } finally { $ks.Dispose() }
   Good "Kill switch ВКЛЮЧЁН: $n постоянных фильтров WFP (переживают падение xray, выход Happ и перезагрузку)."
-  Say ('Напрямую разрешены: ' + (($apps | ForEach-Object { Split-Path $_ -Leaf }) -join ', ') + ', loopback, локальная сеть, DHCP. Остальное только через туннель.')
+  $leaf = { param($l) ($l | ForEach-Object { Split-Path $_ -Leaf }) -join ', ' }
+  Say ('Напрямую разрешены: ' + (& $leaf $apps.System) + ' (только под SYSTEM, как их запускает служба Happ); ' +
+    (& $leaf $apps.User) + '; loopback, локальная сеть, ответы DHCP. Остальное только через туннель.')
   Protect-InstallDir
   Set-WindhawkExclusions
 
