@@ -41,7 +41,7 @@ $job = Start-Job -ArgumentList $cs -ScriptBlock {
   param($cs)
   Add-Type -TypeDefinition $cs -Language CSharp
   [HappKs.KillSwitch]::LayoutCheck()
-  $sd = [HappKs.KillSwitch]::BuildSd('D:(A;;CC;;;SY)')
+  $sd = [HappKs.KillSwitch]::BuildSd([HappKs.KillSwitch]::SystemOnlySddl)
   $back = (New-Object System.Security.AccessControl.RawSecurityDescriptor ([byte[]]$sd), 0).GetSddlForm('All')
   [pscustomobject]@{
     Sddl = $back
@@ -54,7 +54,7 @@ try { $r = Receive-Job (Wait-Job $job -Timeout 120) -ErrorAction Stop } catch { 
 Remove-Job $job -Force
 Check ($null -ne $r) 'C# compiles, LayoutCheck passes'
 if ($r) {
-  Check ($r.Sddl -eq 'D:(A;;CC;;;SY)') "SYSTEM-only SD round-trips (got '$($r.Sddl)')"
+  Check ($r.Sddl -eq 'O:SYG:SYD:(A;;CC;;;SY)') "SYSTEM-only SD has owner/group and round-trips (got '$($r.Sddl)')"
   $plan = @($r.Plan)
   Check ($plan.Count -eq 25) "25 filters planned (got $($plan.Count))"
   Check (@($plan | Where-Object { $_ -like '*permit DHCP*' }).Count -eq 1) 'exactly one DHCP filter'
@@ -89,5 +89,34 @@ Check ($notFound -match 'return') 'uninstall stops when the script is missing'
 # 6. Повышение прав запускает powershell.exe по полному системному пути.
 $raw = Get-Content $script -Raw -Encoding UTF8
 Check ($raw -notmatch "Start-Process -FilePath powershell\.exe") 'elevation uses full powershell path'
+
+# 7. Скрипты с правами администратора не берут пути и модули из окружения пользователя.
+foreach ($f in 'happ-killswitch.ps1', 'install.ps1', 'uninstall.ps1') {
+  $t = Get-Content (Join-Path $root $f) -Raw -Encoding UTF8
+  Check ($t -notmatch '\$env:(SystemRoot|ProgramData|ProgramFiles|windir)\b') "$f does not use user-controlled path variables"
+  Check ($t -match '\$env:PSModulePath\s*=') "$f pins PSModulePath"
+}
+
+# 8. Папка установки - в Program Files, куда пользователь не может заранее создать папку.
+foreach ($f in 'happ-killswitch.ps1', 'install.ps1', 'uninstall.ps1') {
+  $t = Get-Content (Join-Path $root $f) -Raw -Encoding UTF8
+  Check ($t -match '\$InstallDir\s*=\s*Join-Path \(\[Environment\]::GetFolderPath\(''ProgramFiles''\)\) ''HappKillSwitch''') "$f installs to Program Files"
+}
+
+# 9. Установщик заменяет старый блок killswitch в профиле (старый указывал на C:\ProgramData).
+$inst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'install.ps1'), [ref]$null, [ref]$null)
+$fn = $inst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Set-KillswitchBlock' }, $true) | Select-Object -First 1
+Check ($null -ne $fn) 'install.ps1 defines Set-KillswitchBlock'
+if ($fn) {
+  . ([scriptblock]::Create($fn.Extent.Text))
+  $old = "a`r`n# >>> happ-killswitch >>>`r`nfunction killswitch { 'C:\ProgramData\HappKillSwitch' }`r`n# <<< happ-killswitch <<<`r`nb"
+  $new = "# >>> happ-killswitch >>>`r`nfunction killswitch { 'NEW' }`r`n# <<< happ-killswitch <<<"
+  $res = Set-KillswitchBlock $old $new
+  Check ($res -match 'NEW' -and $res -notmatch 'ProgramData' -and $res.StartsWith('a') -and $res.TrimEnd().EndsWith('b')) 'old profile block is replaced, the rest kept'
+  $res2 = Set-KillswitchBlock 'x' $new
+  Check ($res2 -match 'NEW' -and $res2.StartsWith('x')) 'block is appended when absent'
+  $res3 = Set-KillswitchBlock "function killswitch { 'mine' }" $new
+  Check ($null -eq $res3) 'unmarked user function is left alone ($null)'
+}
 
 if ($fails) { Write-Host "$fails FAILED" -ForegroundColor Red; exit 1 } else { Write-Host 'ALL PASSED' -ForegroundColor Green; exit 0 }

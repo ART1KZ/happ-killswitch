@@ -4,17 +4,22 @@
   Запуск:
     powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1
 
-  Удаляет фильтры WFP, папку C:\ProgramData\HappKillSwitch и команду killswitch из профиля PowerShell 7.
+  Удаляет фильтры WFP, папку C:\Program Files\HappKillSwitch (и старую C:\ProgramData\HappKillSwitch)
+  и команду killswitch из профиля PowerShell 7.
   Исключения Windhawk не трогает: они безвредны и защищают Happ от падений.
 #>
 param([switch]$Elevated)
 
 $ErrorActionPreference = 'Stop'
+# Elevated runs must not load modules or take paths from the user's environment: a module in the user's
+# Documents\WindowsPowerShell\Modules would shadow Get-NetAdapter, and %SystemRoot% etc. come from HKCU.
+$env:PSModulePath = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\Modules'
 
-$InstallDir = Join-Path $env:ProgramData 'HappKillSwitch'
+$InstallDir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'HappKillSwitch'
+$OldDir     = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'HappKillSwitch'
 $Target     = Join-Path $InstallDir 'happ-killswitch.ps1'
 $Local      = Join-Path $PSScriptRoot 'happ-killswitch.ps1'
-$Ps51       = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$Ps51       = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
 
 function Test-Admin {
   ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
@@ -62,5 +67,14 @@ if ($script) {
 if (Test-Path -LiteralPath $InstallDir) {
   Remove-Item -LiteralPath $InstallDir -Recurse -Force
   Write-Host "[OK] Папка $InstallDir удалена."
+}
+# Old versions lived in ProgramData. Remove only our files and the folder itself, non-recursively.
+if (Test-Path -LiteralPath $OldDir) {
+  if ((Get-Item -LiteralPath $OldDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { [IO.Directory]::Delete($OldDir, $false) }
+  else {
+    foreach ($f in 'happ-killswitch.ps1', 'install.log') { $p = Join-Path $OldDir $f; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force } }
+    try { [IO.Directory]::Delete($OldDir, $false); Write-Host "[OK] Старая папка $OldDir удалена." }
+    catch { Write-Host "[!!] В $OldDir остались чужие файлы, папку не удаляю." }
+  }
 }
 Write-Host 'Готово: kill switch удалён, интернет работает и без VPN.'

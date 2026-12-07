@@ -18,7 +18,7 @@
     killswitch off        выключить (интернет без VPN снова работает)
     killswitch simulate   проверка: убивает xray как при падении и смотрит, что интернет закрыт
   Без команды killswitch:
-    powershell -NoProfile -ExecutionPolicy Bypass -File C:\ProgramData\HappKillSwitch\happ-killswitch.ps1 status
+    powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\HappKillSwitch\happ-killswitch.ps1" status
 
   Папку Happ скрипт находит по службе HappService, иначе берёт C:\Program Files\FlyFrogLLC\Happ.
 #>
@@ -29,6 +29,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Elevated runs must not load modules or take paths from the user's environment: a module in the user's
+# Documents\WindowsPowerShell\Modules would shadow Get-NetAdapter, and %SystemRoot% etc. come from HKCU.
+$env:PSModulePath = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\Modules'
 
 # No override by environment variable: a user-level HAPP_DIR would be inherited by the elevated "on"
 # and let any program running as the user whitelist its own executables.
@@ -39,7 +42,7 @@ function Find-HappDir {
     $dir = Split-Path -Parent $exe
     if ($dir -and (Test-Path -LiteralPath (Join-Path $dir 'core\xray.exe'))) { return $dir }
   }
-  Join-Path $env:ProgramFiles 'FlyFrogLLC\Happ'
+  Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'FlyFrogLLC\Happ'
 }
 
 $HappDir    = Find-HappDir
@@ -50,7 +53,8 @@ $SystemAppRel = 'happd.exe', 'core\xray.exe', 'tun\sing-box.exe', 'tun2\tun2prox
 # diag talks to happd over local IPC.
 $UserAppRel   = 'Happ.exe', 'happ-tcping.exe', 'happ-diag.exe'
 $TunAlias   = 'happ-xray'
-$InstallDir = Join-Path $env:ProgramData 'HappKillSwitch'
+# Program Files: unlike ProgramData, a non-admin cannot create this folder in advance with their own ACL.
+$InstallDir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'HappKillSwitch'
 $TestTargets = @(@('1.1.1.1', 443), @('8.8.8.8', 443), @('9.9.9.9', 443))
 $WindhawkKey     = 'HKLM:\SOFTWARE\Windhawk\Engine\Settings'
 $WindhawkExclude = 'xray.exe', 'sing-box.exe', 'tun2proxy-bin.exe', 'udpgw-server.exe', 'happd.exe', 'Happ.exe', 'happ-tcping.exe', 'happ-diag.exe', 'cowork-svc.exe'
@@ -160,7 +164,7 @@ namespace HappKs
         static readonly Guid CondIfType     = new Guid("daf8cd14-e09e-4c93-a5ae-c5c13b73ffca");
         static readonly Guid CondUserId     = new Guid("af043a0a-b34d-4f86-979c-c90371af6e66");
         // Grants FWP_ACTRL_MATCH_FILTER (CC) to LocalSystem only: the filter matches only sockets opened under SYSTEM.
-        public const string SystemOnlySddl = "D:(A;;CC;;;SY)";
+        public const string SystemOnlySddl = "O:SYG:SYD:(A;;CC;;;SY)";
 
         const uint RPC_C_AUTHN_WINNT = 10;
         const uint FWP_UINT8 = 1, FWP_UINT16 = 2, FWP_UINT32 = 3, FWP_BYTE_BLOB_TYPE = 12, FWP_SECURITY_DESCRIPTOR_TYPE = 14, FWP_V4_ADDR_MASK = 0x100, FWP_V6_ADDR_MASK = 0x101;
@@ -589,14 +593,6 @@ function Get-ExpectedFilterCount {
   @([HappKs.KillSwitch]::Plan(@($a.User).Count, @($a.System).Count)).Count
 }
 
-function Protect-InstallDir {
-  if (-not $PSScriptRoot -or ($PSScriptRoot.TrimEnd('\') -ine $InstallDir.TrimEnd('\'))) { return }
-  # Folder: owner Administrators, explicit ACL (Admins/SYSTEM full, Users read+execute), inherited by children.
-  & icacls.exe $InstallDir /setowner '*S-1-5-32-544' /T /C /Q | Out-Null
-  & icacls.exe $InstallDir /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /C /Q | Out-Null
-  & icacls.exe (Join-Path $InstallDir '*') /reset /T /C /Q | Out-Null
-}
-
 function Set-WindhawkExclusions {
   if (-not (Test-Path $WindhawkKey)) { return }
   $cur = [string](Get-ItemProperty -Path $WindhawkKey -Name Exclude -ErrorAction SilentlyContinue).Exclude
@@ -620,7 +616,6 @@ function Invoke-On {
   $leaf = { param($l) ($l | ForEach-Object { Split-Path $_ -Leaf }) -join ', ' }
   Say ('Напрямую разрешены: ' + (& $leaf $apps.System) + ' (только под SYSTEM, как их запускает служба Happ); ' +
     (& $leaf $apps.User) + '; loopback, локальная сеть, ответы DHCP. Остальное только через туннель.')
-  Protect-InstallDir
   Set-WindhawkExclusions
 
   if (Test-TunnelUp) {
@@ -663,11 +658,11 @@ function Invoke-Simulate {
   if (Test-Internet) { Bad 'УТЕЧКА: интернет доступен без туннеля!' }
   else { Good 'Без туннеля интернет закрыт: kill switch сработал.' }
 
-  $wsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
+  $wsl = Join-Path ([Environment]::SystemDirectory) 'wsl.exe'
   if (Test-Path $wsl) {
     # Plain "curl --head", judged by exit code only. 7/28 = no route / timeout: nothing got through.
     # 0, and 35/52/56/60 (TLS or reply errors), all mean the TCP handshake with 1.1.1.1 succeeded: a leak.
-    $job = Start-Job { & wsl.exe --exec curl --head --max-time 6 https://1.1.1.1/ 2>&1 | Out-Null; $LASTEXITCODE }
+    $job = Start-Job -ArgumentList $wsl { param($w) & $w --exec curl --head --max-time 6 https://1.1.1.1/ 2>&1 | Out-Null; $LASTEXITCODE }
     if (Wait-Job $job -Timeout 40) {
       $c = "$(Receive-Job $job -ErrorAction SilentlyContinue | Select-Object -Last 1)".Trim()
       if ($c -in '0', '35', '52', '56', '60') { Bad "WSL/Docker: трафик ИДЁТ мимо kill switch (NAT виртуалки не закрыт, код curl $c)." }
@@ -736,5 +731,5 @@ try {
 } catch {
   Bad $_.Exception.Message
 }
-# Always exit explicitly: otherwise $LASTEXITCODE keeps the code of the last native command (icacls).
+# Always exit explicitly: otherwise $LASTEXITCODE keeps the code of the last native command.
 if ($script:Failed) { exit 1 } else { exit 0 }
