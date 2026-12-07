@@ -19,7 +19,7 @@
   Без команды killswitch:
     powershell -NoProfile -ExecutionPolicy Bypass -File C:\ProgramData\HappKillSwitch\happ-killswitch.ps1 status
 
-  Папку Happ скрипт находит по службе HappService; можно задать вручную переменной HAPP_DIR.
+  Папку Happ скрипт находит по службе HappService, иначе берёт C:\Program Files\FlyFrogLLC\Happ.
 #>
 param(
   [Parameter(Position = 0)]
@@ -29,8 +29,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# No override by environment variable: a user-level HAPP_DIR would be inherited by the elevated "on"
+# and let any program running as the user whitelist its own executables.
 function Find-HappDir {
-  if ($env:HAPP_DIR -and (Test-Path -LiteralPath (Join-Path $env:HAPP_DIR 'core\xray.exe'))) { return $env:HAPP_DIR }
   $svc = Get-CimInstance Win32_Service -Filter "Name='HappService'" -ErrorAction SilentlyContinue
   if ($svc -and $svc.PathName) {
     $exe = if ($svc.PathName -match '^"([^"]+)"') { $Matches[1] } else { ($svc.PathName -split ' ')[0] }
@@ -63,7 +64,9 @@ if ($Command -ne 'status' -and -not (Test-Admin)) {
 function Say([string]$m)  { Write-Host $m }
 function Good([string]$m) { Write-Host "[OK] $m" -ForegroundColor Green }
 function Warn([string]$m) { Write-Host "[!!] $m" -ForegroundColor Yellow }
-function Bad([string]$m)  { Write-Host "[XX] $m" -ForegroundColor Red }
+# Any [XX] makes the script exit with code 1, so install.ps1 and uninstall.ps1 can tell a failed run.
+$script:Failed = $false
+function Bad([string]$m)  { $script:Failed = $true; Write-Host "[XX] $m" -ForegroundColor Red }
 
 $cs = @'
 using System;
@@ -140,6 +143,7 @@ namespace HappKs
         static readonly Guid CondAppId      = new Guid("d78e1e87-8644-4ea5-9437-d809ecefc971");
         static readonly Guid CondRemoteAddr = new Guid("b235ae9a-1d64-49b8-a44c-5ff3d9095045");
         static readonly Guid CondRemotePort = new Guid("c35a604d-d22b-4e1a-91b4-68f674ee674b");
+        static readonly Guid CondLocalPort  = new Guid("0c1ba1af-5765-453f-af22-a8f791ac775b");
         static readonly Guid CondProtocol   = new Guid("3971ef2b-623e-4f9a-8cb1-6e79b806b9a7");
         static readonly Guid CondFlags      = new Guid("632ce23b-5167-435c-86d7-e903684aa80c");
         static readonly Guid CondIfType     = new Guid("daf8cd14-e09e-4c93-a5ae-c5c13b73ffca");
@@ -149,13 +153,13 @@ namespace HappKs
         const uint FWP_MATCH_EQUAL = 0, FWP_MATCH_FLAGS_ALL_SET = 6;
         const uint FWP_ACTION_BLOCK = 0x1001, FWP_ACTION_PERMIT = 0x1002;
         const uint FLAG_PERSISTENT = 1;
+        const uint FWPM_FILTER_FLAG_DISABLED = 0x20;
         const uint FWP_CONDITION_FLAG_IS_LOOPBACK = 1;
         const uint IF_TYPE_PROP_VIRTUAL = 53; // Wintun
 
         IntPtr engine = IntPtr.Zero;
         readonly List<IntPtr> allocs = new List<IntPtr>();
         readonly List<IntPtr> wfpAllocs = new List<IntPtr>();
-        IntPtr providerKeyPtr;
         int nextIndex;
 
         public KillSwitch()
@@ -165,8 +169,6 @@ namespace HappKs
             s.displayData.name = Str("Happ kill switch");
             s.txnWaitTimeoutInMSec = 15000;
             Check(Native.FwpmEngineOpen0(IntPtr.Zero, RPC_C_AUTHN_WINNT, IntPtr.Zero, ref s, out engine), "FwpmEngineOpen0");
-            providerKeyPtr = Alloc(16);
-            Marshal.Copy(ProviderKey.ToByteArray(), 0, providerKeyPtr, 16);
         }
 
         public static void LayoutCheck()
@@ -208,19 +210,15 @@ namespace HappKs
             {
                 RemoveObjects();
 
-                Provider pr = new Provider();
-                pr.providerKey = ProviderKey;
-                pr.displayData.name = Str("Happ kill switch");
-                pr.displayData.description = Str("Blocks traffic outside the Happ tunnel");
-                pr.flags = FLAG_PERSISTENT;
-                Check(Native.FwpmProviderAdd0(engine, ref pr, IntPtr.Zero), "FwpmProviderAdd0");
-
+                // No WFP provider on purpose. Microsoft documents that a provider's filters are disabled at
+                // every BFE start if the provider has no auto-start Windows service (FWPM_FILTER_FLAG_DISABLED).
+                // Filters without a provider are not subject to that rule. RemoveObjects still deletes the
+                // provider that older versions created.
                 SubLayer sl = new SubLayer();
                 sl.subLayerKey = SubLayerKey;
                 sl.displayData.name = Str("Happ kill switch");
                 sl.displayData.description = Str("Happ kill switch filters");
                 sl.flags = FLAG_PERSISTENT;
-                sl.providerKey = providerKeyPtr;
                 sl.weight = 0xFFFF;
                 Check(Native.FwpmSubLayerAdd0(engine, ref sl, IntPtr.Zero), "FwpmSubLayerAdd0");
 
@@ -256,15 +254,25 @@ namespace HappKs
             }
         }
 
+        // Filters that exist but that BFE reports as disabled (FWPM_FILTER_FLAG_DISABLED); set by CountFilters.
+        public int DisabledFilters;
+
         public int CountFilters()
         {
             int n = 0;
+            DisabledFilters = 0;
             for (int i = 0; i < MaxFilters; i++)
             {
                 Guid k = FilterKey(i);
                 IntPtr f;
                 uint r = Native.FwpmFilterGetByKey0(engine, ref k, out f);
-                if (r == 0) { n++; Native.FwpmFreeMemory0(ref f); }
+                if (r == 0)
+                {
+                    n++;
+                    uint flags = (uint)Marshal.ReadInt32(f, (int)Marshal.OffsetOf(typeof(Filter), "flags"));
+                    if ((flags & FWPM_FILTER_FLAG_DISABLED) != 0) DisabledFilters++;
+                    Native.FwpmFreeMemory0(ref f);
+                }
                 else if (r == 5 || r == 0x80070005) n++;   // exists, but non-admin may not read it (missing keys return NOT_FOUND)
                 else if (!IsNotFound(r)) Check(r, "FwpmFilterGetByKey0");
             }
@@ -285,8 +293,11 @@ namespace HappKs
             AddFilter(layer, "permit tunnel (Wintun) " + tag, FWP_ACTION_PERMIT, 13,
                 new Condition[] { CondInt(CondIfType, FWP_UINT32, IF_TYPE_PROP_VIRTUAL, FWP_MATCH_EQUAL) });
 
+            // Only the DHCP client port pair (68->67, 546->547). Without the local port, any program could
+            // reach any internet host over UDP/67. The server address stays open: some ISPs run DHCP on a public IP.
             AddFilter(layer, "permit DHCP " + tag, FWP_ACTION_PERMIT, 12, new Condition[] {
                 CondInt(CondProtocol, FWP_UINT8, 17, FWP_MATCH_EQUAL),
+                CondInt(CondLocalPort, FWP_UINT16, (uint)(v6 ? 546 : 68), FWP_MATCH_EQUAL),
                 CondInt(CondRemotePort, FWP_UINT16, (uint)(v6 ? 547 : 67), FWP_MATCH_EQUAL) });
 
             Condition[] lan = v6
@@ -306,7 +317,6 @@ namespace HappKs
             f.displayData.name = Str("Happ kill switch: " + name);
             f.displayData.description = Str("Happ kill switch");
             f.flags = FLAG_PERSISTENT;
-            f.providerKey = providerKeyPtr;
             f.layerKey = layer;
             f.subLayerKey = SubLayerKey;
             f.weight.type = FWP_UINT8;
@@ -436,7 +446,7 @@ function Test-TunnelUp {
 
 # Connectivity checks are in-process TCP connects, not curl: Microsoft Defender flags
 # "curl -s -o NUL ..." launched from an elevated PowerShell as ClickFix (Trojan) and kills it,
-# which would make the self-test fail and roll the kill switch back.
+# which would make the self-test report a false failure.
 function Test-Tcp([string]$Ip, [int]$Port, [string]$BindIp) {
   $c = $null
   try {
@@ -468,8 +478,16 @@ function Get-PhysicalIPv4 {
 }
 
 function Get-FilterCount {
+  (Get-FilterState).Count
+}
+
+# Count = filters present; Disabled = filters BFE reports as disabled (readable only with admin rights).
+function Get-FilterState {
   $ks = New-Object HappKs.KillSwitch
-  try { $ks.CountFilters() } finally { $ks.Dispose() }
+  try {
+    $n = $ks.CountFilters()
+    [pscustomobject]@{ Count = $n; Disabled = $ks.DisabledFilters }
+  } finally { $ks.Dispose() }
 }
 
 function Protect-InstallDir {
@@ -508,9 +526,9 @@ function Invoke-On {
     if (Test-Internet) {
       Good 'Через туннель интернет работает.'
     } else {
-      Bad 'Через туннель интернет НЕ работает. Откатываю kill switch, чтобы ты не остался без сети.'
-      Invoke-Off
-      Warn 'Проверь, что Happ подключён и сервер отвечает, потом снова выполни on.'
+      # Never roll back on our own: once on, the kill switch stays on until an explicit "off".
+      Bad 'Через туннель интернет сейчас НЕ работает. Kill switch остаётся ВКЛЮЧЁННЫМ: без VPN трафик не пойдёт.'
+      Warn 'Переподключи Happ или смени сервер. Выключить защиту можно только вручную: killswitch off.'
       return
     }
     $ip = Get-PhysicalIPv4
@@ -546,12 +564,13 @@ function Invoke-Simulate {
 
   $wsl = Join-Path $env:SystemRoot 'System32\wsl.exe'
   if (Test-Path $wsl) {
-    # Plain "curl --head", judged by exit code only (0 = reached the internet, 7/28 = no route / timeout).
+    # Plain "curl --head", judged by exit code only. 7/28 = no route / timeout: nothing got through.
+    # 0, and 35/52/56/60 (TLS or reply errors), all mean the TCP handshake with 1.1.1.1 succeeded: a leak.
     $job = Start-Job { & wsl.exe --exec curl --head --max-time 6 https://1.1.1.1/ 2>&1 | Out-Null; $LASTEXITCODE }
     if (Wait-Job $job -Timeout 40) {
       $c = "$(Receive-Job $job -ErrorAction SilentlyContinue | Select-Object -Last 1)".Trim()
-      if ($c -eq '0') { Warn 'WSL/Docker: трафик ИДЁТ мимо kill switch (NAT виртуалки не закрыт).' }
-      elseif ($c -in '7', '28', '35', '56') { Good 'WSL/Docker: тоже закрыт.' }
+      if ($c -in '0', '35', '52', '56', '60') { Bad "WSL/Docker: трафик ИДЁТ мимо kill switch (NAT виртуалки не закрыт, код curl $c)." }
+      elseif ($c -in '7', '28') { Good 'WSL/Docker: тоже закрыт.' }
       else { Say "WSL: непонятный результат (код $c), пропускаю." }
     } else { Say 'WSL не ответил за 40 с, пропускаю.' }
     Remove-Job $job -Force
@@ -570,8 +589,10 @@ function Show-Status {
   Say ''
   Say '=== Состояние ==='
   try {
-    $n = Get-FilterCount
-    if ($n -gt 0) { Good "Kill switch ВКЛЮЧЁН: $n фильтров WFP." } else { Warn 'Kill switch ВЫКЛЮЧЕН.' }
+    $st = Get-FilterState
+    $n = $st.Count
+    if ($st.Disabled -gt 0) { Bad "Windows ОТКЛЮЧИЛА $($st.Disabled) из $n фильтров: защита не действует. Выполни killswitch on." }
+    elseif ($n -gt 0) { Good "Kill switch ВКЛЮЧЁН: $n фильтров WFP." } else { Warn 'Kill switch ВЫКЛЮЧЕН.' }
   } catch { Warn "Не удалось прочитать фильтры WFP: $($_.Exception.Message)" }
 
   if (Test-TunnelUp) { Good "Туннель $TunAlias поднят." } else { Warn "Туннель $TunAlias не поднят (Happ не подключён)." }
@@ -606,3 +627,5 @@ try {
 } catch {
   Bad $_.Exception.Message
 }
+# Always exit explicitly: otherwise $LASTEXITCODE keeps the code of the last native command (icacls).
+if ($script:Failed) { exit 1 } else { exit 0 }

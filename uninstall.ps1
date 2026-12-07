@@ -44,7 +44,16 @@ if (-not $Elevated) {
 }
 
 $script = if (Test-Path -LiteralPath $Target) { $Target } elseif (Test-Path -LiteralPath $Local) { $Local } else { $null }
-if ($script) { & $script off } else { Write-Host '[!!] Скрипт не найден, фильтры удалить нечем.' }
+if ($script) {
+  # Reset first: an installed copy older than the exit-code change never calls exit, leaving $LASTEXITCODE $null.
+  $LASTEXITCODE = 0
+  & $script off
+  if ($LASTEXITCODE -ne 0) {
+    # Keep the folder: without the script the filters could not be removed later.
+    Write-Host "[XX] Фильтры удалить не удалось, папку $InstallDir оставляю. Исправь ошибку выше и запусти uninstall.ps1 снова." -ForegroundColor Red
+    return
+  }
+} else { Write-Host '[!!] Скрипт не найден, фильтры удалить нечем.' }
 
 if (Test-Path -LiteralPath $InstallDir) {
   Remove-Item -LiteralPath $InstallDir -Recurse -Force

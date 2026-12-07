@@ -7,7 +7,7 @@
   Что делает:
     1. Добавляет команду killswitch в профиль PowerShell 7 текущего пользователя.
     2. Запрашивает UAC и копирует скрипт в C:\ProgramData\HappKillSwitch (менять могут только администраторы).
-    3. Включает kill switch и проверяет, что интернет через туннель работает (иначе откатывает).
+    3. Включает kill switch и проверяет, что интернет через туннель работает (если нет, сообщает об ошибке, но защиту не снимает).
     4. Если исключения Windhawk поменялись, предлагает перезапустить Windhawk.
   Лог установки: C:\ProgramData\HappKillSwitch\install.log
 
@@ -96,7 +96,13 @@ try {
   }
 
   $whBefore = Get-WindhawkExclude
+  $LASTEXITCODE = 0
   & $Target on
+  if ($LASTEXITCODE -ne 0) {
+    Write-Host ''
+    Write-Host '[XX] Включение не прошло (сообщения [XX] выше). Скрипт установлен, но работу kill switch проверь: killswitch' -ForegroundColor Red
+    return
+  }
   $whAfter = Get-WindhawkExclude
 
   $wh = Get-Service -Name Windhawk -ErrorAction SilentlyContinue
