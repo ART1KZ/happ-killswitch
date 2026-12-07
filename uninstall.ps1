@@ -53,7 +53,11 @@ if ($script) {
     Write-Host "[XX] Фильтры удалить не удалось, папку $InstallDir оставляю. Исправь ошибку выше и запусти uninstall.ps1 снова." -ForegroundColor Red
     return
   }
-} else { Write-Host '[!!] Скрипт не найден, фильтры удалить нечем.' }
+} else {
+  # Without the script the filters stay, and the internet may still be closed: do not report success.
+  Write-Host "[XX] Скрипт не найден ни в $InstallDir, ни рядом с uninstall.ps1: фильтры удалить нечем. Запусти uninstall.ps1 из папки репозитория." -ForegroundColor Red
+  return
+}
 
 if (Test-Path -LiteralPath $InstallDir) {
   Remove-Item -LiteralPath $InstallDir -Recurse -Force

@@ -69,12 +69,15 @@ if ($r) {
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
   [Security.Principal.WindowsBuiltInRole]::Administrator)
 $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script status 2>&1 | Out-String
-Check ($LASTEXITCODE -eq 0) "status exits 0 (got $LASTEXITCODE)"
-if (-not $isAdmin -and $out -match 'фильтр') {
+$code = $LASTEXITCODE
+# 1 is legitimate only for a reported problem, e.g. filters left by another version of the script.
+$mismatch = $out -match 'от другой версии'
+Check ($code -eq 0 -or ($code -eq 1 -and $mismatch)) "status exits 0, or 1 with a reported mismatch (got $code)"
+if (-not $isAdmin) {
   if ($out -match 'ВЫКЛЮЧЕН') { Write-Host 'SKIP status wording: kill switch is off on this machine' }
   else {
     Check ($out -notmatch 'Kill switch ВКЛЮЧЁН') 'non-admin status does not claim verified ON'
-    Check ($out -match 'только администратору') 'non-admin status says verification needs admin'
+    Check ($out -match 'только администратору' -or $mismatch) 'non-admin status says verification needs admin (or reports a mismatch)'
   }
 }
 

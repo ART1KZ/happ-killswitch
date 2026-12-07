@@ -62,7 +62,9 @@ function Test-Admin {
 
 if ($Command -ne 'status' -and -not (Test-Admin)) {
   $argList = "-NoProfile -ExecutionPolicy Bypass -NoExit -File `"$PSCommandPath`" $Command"
-  Start-Process -FilePath powershell.exe -Verb RunAs -ArgumentList $argList
+  # Full path from the API, not from PATH or %SystemRoot%: the user controls both, and this process gets elevated.
+  $ps51 = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+  Start-Process -FilePath $ps51 -Verb RunAs -ArgumentList $argList
   Write-Host 'Открываю окно администратора (подтверди UAC)...'
   return
 }
@@ -321,11 +323,14 @@ namespace HappKs
 
         // Filters that exist but that BFE reports as disabled (FWPM_FILTER_FLAG_DISABLED); set by CountFilters.
         public int DisabledFilters;
+        // Filters that exist but that this account may not read (non-admin): their disabled flag is unknown.
+        public int UnreadableFilters;
 
         public int CountFilters()
         {
             int n = 0;
             DisabledFilters = 0;
+            UnreadableFilters = 0;
             for (int i = 0; i < MaxFilters; i++)
             {
                 Guid k = FilterKey(i);
@@ -338,7 +343,7 @@ namespace HappKs
                     if ((flags & FWPM_FILTER_FLAG_DISABLED) != 0) DisabledFilters++;
                     Native.FwpmFreeMemory0(ref f);
                 }
-                else if (r == 5 || r == 0x80070005) n++;   // exists, but non-admin may not read it (missing keys return NOT_FOUND)
+                else if (r == 5 || r == 0x80070005) { n++; UnreadableFilters++; }   // exists, but non-admin may not read it (missing keys return NOT_FOUND)
                 else if (!IsNotFound(r)) Check(r, "FwpmFilterGetByKey0");
             }
             return n;
@@ -568,13 +573,20 @@ function Get-FilterCount {
   (Get-FilterState).Count
 }
 
-# Count = filters present; Disabled = filters BFE reports as disabled (readable only with admin rights).
+# Count = filters present; Disabled = filters BFE reports as disabled (readable only with admin rights);
+# Unreadable = filters present but not readable by this account, so their disabled flag is unknown.
 function Get-FilterState {
   $ks = New-Object HappKs.KillSwitch
   try {
     $n = $ks.CountFilters()
-    [pscustomobject]@{ Count = $n; Disabled = $ks.DisabledFilters }
+    [pscustomobject]@{ Count = $n; Disabled = $ks.DisabledFilters; Unreadable = $ks.UnreadableFilters }
   } finally { $ks.Dispose() }
+}
+
+# How many filters "on" would install with the Happ found now; $null if Happ is not found.
+function Get-ExpectedFilterCount {
+  try { $a = Get-HappApps } catch { return $null }
+  @([HappKs.KillSwitch]::Plan(@($a.User).Count, @($a.System).Count)).Count
 }
 
 function Protect-InstallDir {
@@ -680,8 +692,16 @@ function Show-Status {
   try {
     $st = Get-FilterState
     $n = $st.Count
-    if ($st.Disabled -gt 0) { Bad "Windows ОТКЛЮЧИЛА $($st.Disabled) из $n фильтров: защита не действует. Выполни killswitch on." }
-    elseif ($n -gt 0) { Good "Kill switch ВКЛЮЧЁН: $n фильтров WFP." } else { Warn 'Kill switch ВЫКЛЮЧЕН.' }
+    $want = Get-ExpectedFilterCount
+    if ($n -eq 0) { Warn 'Kill switch ВЫКЛЮЧЕН.' }
+    elseif ($st.Disabled -gt 0) { Bad "Windows ОТКЛЮЧИЛА $($st.Disabled) из $n фильтров: защита не действует. Выполни killswitch on." }
+    elseif ($null -ne $want -and $n -ne $want) {
+      Bad "Фильтров $n, а эта версия ставит ${want}: они от другой версии скрипта или неполные. Выполни killswitch on."
+    }
+    elseif ($st.Unreadable -gt 0) {
+      Warn "Фильтры на месте ($n), но отключила ли их Windows, видно только администратору: killswitch on или status из окна администратора."
+    }
+    else { Good "Kill switch ВКЛЮЧЁН: $n фильтров WFP, все действуют." }
   } catch { Warn "Не удалось прочитать фильтры WFP: $($_.Exception.Message)" }
 
   if (Test-TunnelUp) { Good "Туннель $TunAlias поднят." } else { Warn "Туннель $TunAlias не поднят (Happ не подключён)." }
